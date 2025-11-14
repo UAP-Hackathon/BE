@@ -66,9 +66,11 @@ class User(Base):
     message = Column(String, nullable=True)
     resume = Column(String, nullable=True)
     cv = Column(LargeBinary, nullable=True)  # For storing CV PDF as binary data
+    career_roadmap = Column(JSON, nullable=True)
     
 
     role = relationship("Role", back_populates="users")
+    chat_sessions = relationship("ChatSession", back_populates="user")
 
 
 
@@ -94,5 +96,18 @@ class Job(Base):
     
     skills = Column(JSON, nullable=False)
     experience = Column(JSON, nullable=False)
-    
+
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+
+    id = Column(String, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    title = Column(String, nullable=False)
+    interview_type = Column(String, nullable=True)
+    messages = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    user = relationship("User", back_populates="chat_sessions")
+
     

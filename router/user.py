@@ -98,6 +98,7 @@ async def all_users(
             "cv_data": cv_base64,  # Include CV as base64 string
             "cv_summary": cv_summary,  # Include CV summary if available
             "cv_key_info": cv_key_info,  # Include key info extracted from CV
+            "career_roadmap": user.career_roadmap,
             "created_at": user.created_at.strftime(
                 "%Y-%m-%d %H:%M:%S"
             ) if user.created_at else None  # Convert datetime to string
@@ -288,4 +289,3 @@ async def get_my_cv_summary(
             "full_text": cv_text[:1000] + "..." if len(cv_text) > 1000 else cv_text  # Truncate long text
         }
     )
-

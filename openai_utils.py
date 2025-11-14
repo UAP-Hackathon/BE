@@ -1,6 +1,9 @@
 import json
+from datetime import datetime
 from html import escape
 from typing import List, Dict, Any, Optional
+from urllib.parse import quote_plus
+
 import openai
 from config import settings
 
@@ -488,3 +491,483 @@ This text belongs to the '{field_name}' section. Return only the corrected text:
         except Exception as exc:
             print(f"Error correcting text: {exc}")
             return text
+
+
+class JobRecommender:
+    """Provide external job lead suggestions leveraging OpenAI."""
+
+    @staticmethod
+    def suggest_jobs(
+        skills: List[str],
+        desired_role: Optional[str] = None,
+        location: Optional[str] = None,
+        missing_skills: Optional[List[str]] = None,
+        num_suggestions: int = 5,
+    ) -> List[Dict[str, Any]]:
+        skills = [skill for skill in (skills or []) if skill]
+        missing_skills = [skill for skill in (missing_skills or []) if skill]
+
+        if not skills and not desired_role:
+            return JobRecommender._fallback_suggestions(desired_role, location, skills)
+
+        prompt = f"""
+You are a Bangladeshi tech career coach. Suggest {num_suggestions} current job opportunities from LinkedIn, BD Jobs, or Glassdoor for a candidate.
+
+Candidate profile:
+- Target role: {desired_role or 'Full-stack / software engineer'}
+- Location preference: {location or 'Bangladesh'}
+- Core skills: {', '.join(skills) if skills else 'Generalist developer'}
+- Skill gaps to improve: {', '.join(missing_skills) if missing_skills else 'None provided'}
+
+Return a JSON array with objects using this schema:
+[
+  {{
+    "title": "Role title",
+    "company": "Company name or descriptor",
+    "source": "LinkedIn" | "BD Jobs" | "Glassdoor",
+    "url": "Direct job URL or a precise search URL",
+    "summary": "Why this opportunity fits the candidate",
+    "key_skills": ["skill1", "skill2", "skill3"]
+  }}
+]
+
+Keep the summaries concise (max 2 sentences) and highlight how the role connects to the candidate's strengths or missing skills.
+"""
+
+        try:
+            response = openai.chat.completions.create(
+                model="gpt-4o-mini",
+                temperature=0.45,
+                max_tokens=900,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You are a meticulous career assistant that outputs strict JSON.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+            )
+
+            content = response.choices[0].message.content.strip()
+            json_blob = JobRecommender._extract_json(content)
+            parsed = json.loads(json_blob)
+
+            cleaned: List[Dict[str, Any]] = []
+            for suggestion in parsed:
+                if not isinstance(suggestion, dict):
+                    continue
+                cleaned.append(
+                    {
+                        "title": suggestion.get("title") or desired_role or "Software Engineer",
+                        "company": suggestion.get("company") or "Top Employer",
+                        "source": suggestion.get("source") or "LinkedIn",
+                        "url": suggestion.get("url"),
+                        "summary": suggestion.get("summary") or "Great alignment with your stack.",
+                        "key_skills": [
+                            skill
+                            for skill in suggestion.get("key_skills", [])
+                            if isinstance(skill, str) and skill.strip()
+                        ],
+                    }
+                )
+
+            if cleaned:
+                return cleaned
+        except Exception as exc:  # pragma: no cover - API/network fallbacks
+            print(f"Error generating job suggestions: {exc}")
+
+        return JobRecommender._fallback_suggestions(desired_role, location, skills)
+
+    @staticmethod
+    def _extract_json(raw_content: str) -> str:
+        if raw_content.startswith("[") and raw_content.endswith("]"):
+            return raw_content
+
+        if "```" in raw_content:
+            parts = raw_content.split("```")
+            for part in parts:
+                part = part.strip()
+                if part.startswith("[") and part.endswith("]"):
+                    return part
+
+        start = raw_content.find("[")
+        end = raw_content.rfind("]")
+        if start != -1 and end != -1:
+            return raw_content[start : end + 1]
+
+        raise ValueError("No JSON array found in OpenAI response")
+
+    @staticmethod
+    def _fallback_suggestions(
+        desired_role: Optional[str],
+        location: Optional[str],
+        skills: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        role = desired_role or "Software Engineer"
+        place = location or "Bangladesh"
+        encoded_role = quote_plus(role)
+        encoded_location = quote_plus(place)
+        skills_fragment = quote_plus(",".join(skills or []) or role)
+        base_skills = (skills or [])[:4]
+
+        return [
+            {
+                "title": role,
+                "company": "Explore LinkedIn listings",
+                "source": "LinkedIn",
+                "url": f"https://www.linkedin.com/jobs/search/?keywords={encoded_role}&location={encoded_location}",
+                "summary": f"Find LinkedIn roles for {role} around {place}.",
+                "key_skills": base_skills,
+            },
+            {
+                "title": f"{role} (BD Jobs)",
+                "company": "BD Jobs",
+                "source": "BD Jobs",
+                "url": f"https://jobs.bdjobs.com/jobsearch.asp?fcatId=8&q={skills_fragment}",
+                "summary": "BD Jobs regularly posts local openings aligned with your stack.",
+                "key_skills": base_skills,
+            },
+            {
+                "title": f"{role} Opportunities",
+                "company": "Glassdoor",
+                "source": "Glassdoor",
+                "url": f"https://www.glassdoor.com/Job/jobs.htm?sc.keyword={encoded_role}&locT=C&locId=115&locKeyword={encoded_location}",
+                "summary": "Glassdoor adds salary insights plus interview trends.",
+                "key_skills": base_skills,
+            },
+        ]
+
+
+class ResumeContentGenerator:
+    @staticmethod
+    def generate_sections(profile_payload: Dict[str, Any]) -> Dict[str, Any]:
+        prompt = f"""
+You are a professional resume writer. Using the following profile data, craft polished resume sections.
+
+Profile JSON:
+{json.dumps(profile_payload)[:7000]}
+
+Return ONLY valid JSON with this structure:
+{{
+  "summary": "short paragraph",
+  "personal_details": [{{"label": "", "value": ""}}],
+  "specializations": [""],
+  "interests": [""],
+  "interests_detailed": [""],
+  "contact_items": [{{"label": "Email", "value": "value", "display": "Optional", "icon": "fa-solid fa-at"}}],
+  "skills": [{{"label": "", "items": ["skill"]}}],
+  "experience": [{{"period": "", "title": "", "company": "", "location": "", "highlights": ["" ]}}],
+  "education": [{{"period": "", "institution": "", "degree": "", "details": ["" ]}}]
+}}
+
+Use the provided data; do not fabricate employers or dates. If data is missing, leave the arrays empty.
+"""
+
+        try:
+            response = openai.chat.completions.create(
+                model="gpt-4o-mini",
+                temperature=0.35,
+                max_tokens=900,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You convert profile data into clean JSON resume sections.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+            )
+            raw_content = response.choices[0].message.content.strip()
+            if raw_content.startswith("```"):
+                if "```json" in raw_content:
+                    raw_content = raw_content.split("```json", 1)[1].split("```", 1)[0].strip()
+                else:
+                    raw_content = raw_content.split("```", 1)[1].split("```", 1)[0].strip()
+            return json.loads(raw_content)
+        except Exception as exc:  # pragma: no cover - fallback path
+            print(f"Error generating resume sections: {exc}")
+            return ResumeContentGenerator._fallback_sections(profile_payload)
+
+    @staticmethod
+    def generate_full_document(profile_payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        prompt = f"""
+You are an ATS-friendly resume builder. Using this profile JSON, create a complete HTML resume with inline CSS only.
+
+Profile JSON:
+{json.dumps(profile_payload)[:7000]}
+
+Requirements:
+- Use a clean, single-column or two-column layout in light colors (white background, blue/sky accents, dark text).
+- Highlight name, headline, contact details, summary, experience, education, skills, and interests.
+- Never fabricate data beyond what is inferred from the profile.
+- Include subtle section dividers, rounded cards, and spacing for readability.
+
+Return ONLY valid JSON with this structure:
+{{
+  "html": "<!DOCTYPE html>...full resume markup...",
+  "sections": {{
+    "summary": "",
+    "specializations": [],
+    "interests": [],
+    "skills": [{{"label": "", "items": []}}],
+    "experience": [{{"period": "", "title": "", "company": "", "location": "", "highlights": []}}],
+    "education": [{{"period": "", "institution": "", "degree": "", "details": []}}],
+    "contact_items": [{{"label": "", "value": "", "icon": ""}}],
+    "personal_details": [{{"label": "", "value": ""}}]
+  }}
+}}
+"""
+
+        try:
+            response = openai.chat.completions.create(
+                model="gpt-4o-mini",
+                temperature=0.3,
+                max_tokens=1600,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You turn profile JSON into complete HTML resumes with blue/white themes.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+            )
+            raw_content = response.choices[0].message.content.strip()
+            if raw_content.startswith("```"):
+                if "```json" in raw_content:
+                    raw_content = raw_content.split("```json", 1)[1].split("```", 1)[0].strip()
+                else:
+                    raw_content = raw_content.split("```", 1)[1].split("```", 1)[0].strip()
+            parsed = json.loads(raw_content)
+            return parsed
+        except Exception as exc:  # pragma: no cover - fallback path
+            print(f"Error generating full CV document: {exc}")
+            return None
+
+    @staticmethod
+    def _fallback_sections(profile_payload: Dict[str, Any]) -> Dict[str, Any]:
+        contact_items = []
+        email = profile_payload.get("email")
+        if email:
+            contact_items.append({"label": "Email", "value": email, "icon": "fa-solid fa-at"})
+        phone = profile_payload.get("phone")
+        if phone:
+            contact_items.append({"label": "Phone", "value": phone, "icon": "fa-solid fa-phone"})
+        location = profile_payload.get("location")
+        if location:
+            contact_items.append({"label": "Location", "value": location, "icon": "fa-solid fa-location-dot"})
+
+        skills = profile_payload.get("skills") or []
+        if isinstance(skills, dict):
+            skills = [
+                {"label": key.title(), "items": value if isinstance(value, list) else [value]}
+                for key, value in skills.items()
+                if value
+            ]
+        elif isinstance(skills, list):
+            skills = [{"label": "Core Skills", "items": skills}]
+        else:
+            skills = []
+
+        experience = profile_payload.get("experience") or []
+        if isinstance(experience, list):
+            parsed_exp = []
+            for item in experience[:3]:
+                if isinstance(item, str):
+                    parsed_exp.append({"title": item, "highlights": [item]})
+                elif isinstance(item, dict):
+                    parsed_exp.append(item)
+            experience = parsed_exp
+        else:
+            experience = []
+
+        education = profile_payload.get("education")
+        if isinstance(education, list):
+            education = education[:2]
+        elif education:
+            education = [education]
+        else:
+            education = []
+
+        return {
+            "summary": profile_payload.get("summary") or profile_payload.get("about") or "",
+            "personal_details": profile_payload.get("personal_details") or [],
+            "specializations": profile_payload.get("specializations") or (profile_payload.get("skills") or [])[:4],
+            "interests": profile_payload.get("interests") or [],
+            "interests_detailed": profile_payload.get("interests_detailed") or [],
+            "contact_items": contact_items,
+            "skills": skills,
+            "experience": experience,
+            "education": education,
+        }
+
+class CareerRoadmapGenerator:
+    """Create multi-phase learning plans using OpenAI with deterministic fallbacks."""
+
+    @staticmethod
+    def generate(
+        target_role: str,
+        timeframe_months: int,
+        skills: Optional[List[str]] = None,
+        available_hours: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        skills = [skill for skill in (skills or []) if skill]
+        timeframe_months = max(1, min(timeframe_months, 12))
+        available_hours = available_hours or 6
+
+        prompt = f"""
+You are a seasoned tech mentor. Build a practical learning roadmap for a candidate.
+
+Candidate details:
+- Target role: {target_role}
+- Timeframe: {timeframe_months} months
+- Weekly study hours: {available_hours}
+- Known skills: {', '.join(skills) if skills else 'General programming fundamentals'}
+
+Return strict JSON using this shape:
+{{
+  "target_role": "",
+  "timeframe_months": {timeframe_months},
+  "weekly_time_commitment": "6-8 hours",
+  "phases": [
+    {{
+      "name": "Phase name",
+      "duration": "Weeks 1-2",
+      "focus": "Short description",
+      "topics": ["topic"],
+      "projects": ["project idea"],
+      "milestones": ["milestone"]
+    }}
+  ],
+  "application_strategy": "When to start applying",
+  "project_ideas": ["extra ideas"],
+  "notes": "Motivational or resource tips"
+}}
+
+Ensure phases progress logically, include at least one hands-on project per phase, and clearly state when to begin applying for roles.
+"""
+
+        plan: Dict[str, Any]
+        try:
+            response = openai.chat.completions.create(
+                model="gpt-4o-mini",
+                temperature=0.4,
+                max_tokens=1400,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You are an encouraging tech career coach who returns concise JSON only.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+            )
+            raw_content = response.choices[0].message.content.strip()
+            json_blob = CareerRoadmapGenerator._extract_json(raw_content)
+            plan = json.loads(json_blob)
+        except Exception as exc:  # pragma: no cover - fallback path
+            print(f"Error generating roadmap via OpenAI: {exc}")
+            plan = CareerRoadmapGenerator._fallback_plan(target_role, timeframe_months, skills, available_hours)
+
+        plan.setdefault("target_role", target_role)
+        plan.setdefault("timeframe_months", timeframe_months)
+        plan.setdefault("weekly_time_commitment", f"{available_hours}-{available_hours + 2} hrs/week")
+        plan.setdefault("phases", [])
+        plan.setdefault("project_ideas", [])
+        plan.setdefault("application_strategy", "Start applying once you complete the capstone project and feel confident with mock interviews.")
+        plan.setdefault("notes", "Track progress weekly and schedule mock interviews.")
+
+        plan["generated_at"] = datetime.utcnow().isoformat()
+        plan["shareable_text"] = CareerRoadmapGenerator._format_text(plan)
+        return plan
+
+    @staticmethod
+    def _extract_json(raw_content: str) -> str:
+        if raw_content.startswith("{") and raw_content.endswith("}"):
+            return raw_content
+
+        if "```" in raw_content:
+            blocks = raw_content.split("```")
+            for block in blocks:
+                block = block.strip()
+                if block.startswith("{") and block.endswith("}"):
+                    return block
+
+        start = raw_content.find("{")
+        end = raw_content.rfind("}")
+        if start != -1 and end != -1:
+            return raw_content[start : end + 1]
+
+        raise ValueError("No JSON object found in OpenAI response")
+
+    @staticmethod
+    def _fallback_plan(
+        target_role: str,
+        timeframe_months: int,
+        skills: Optional[List[str]],
+        available_hours: int,
+    ) -> Dict[str, Any]:
+        phases: List[Dict[str, Any]] = []
+        month_labels = [f"Month {idx + 1}" for idx in range(timeframe_months)]
+        skill_pool = skills or ["JavaScript", "React", "APIs", "Databases"]
+
+        for idx, label in enumerate(month_labels):
+            focus = "Foundations" if idx == 0 else ("Projects & depth" if idx >= timeframe_months - 1 else "Build & iterate")
+            topics = [f"Deep dive: {skill}" for skill in skill_pool[idx % len(skill_pool): (idx % len(skill_pool)) + 2]]
+            projects = [f"Mini project {idx + 1}: Apply {skill_pool[idx % len(skill_pool)]} to a real dataset"]
+            milestones = ["Publish progress recap", "Demo to a peer/mentor"]
+            phases.append(
+                {
+                    "name": f"{label} - {focus}",
+                    "duration": f"Weeks {idx * 4 + 1}-{(idx + 1) * 4}",
+                    "focus": focus,
+                    "topics": topics,
+                    "projects": projects,
+                    "milestones": milestones,
+                }
+            )
+
+        return {
+            "target_role": target_role,
+            "timeframe_months": timeframe_months,
+            "weekly_time_commitment": f"{available_hours}-{available_hours + 2} hrs/week",
+            "phases": phases,
+            "application_strategy": "Start networking in the second half and apply once you can pitch your capstone.",
+            "project_ideas": [
+                "Capstone: end-to-end app that mirrors the responsibilities of your target role",
+                "Public portfolio with at least 2 polished case studies",
+            ],
+            "notes": "Use weekends for mock interviews and keep updating your CV with new wins.",
+        }
+
+    @staticmethod
+    def _format_text(plan: Dict[str, Any]) -> str:
+        lines = [
+            f"Career Roadmap for {plan.get('target_role', 'your target role')}",
+            f"Timeframe: {plan.get('timeframe_months')} months",
+            f"Weekly commitment: {plan.get('weekly_time_commitment')}",
+            "",
+        ]
+        for phase in plan.get("phases", []):
+            lines.append(f"{phase.get('name', 'Phase')}: {phase.get('duration', '')}")
+            lines.append(f"Focus: {phase.get('focus', '')}")
+            if phase.get("topics"):
+                lines.append("  Topics:")
+                for topic in phase["topics"]:
+                    lines.append(f"    - {topic}")
+            if phase.get("projects"):
+                lines.append("  Projects:")
+                for project in phase["projects"]:
+                    lines.append(f"    - {project}")
+            if phase.get("milestones"):
+                lines.append("  Milestones:")
+                for milestone in phase["milestones"]:
+                    lines.append(f"    - {milestone}")
+            lines.append("")
+
+        if plan.get("application_strategy"):
+            lines.append(f"Application strategy: {plan['application_strategy']}")
+        if plan.get("project_ideas"):
+            lines.append("Additional project ideas:")
+            for idea in plan["project_ideas"]:
+                lines.append(f"  - {idea}")
+        if plan.get("notes"):
+            lines.append(f"Notes: {plan['notes']}")
+        return "\n".join(lines).strip()

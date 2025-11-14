@@ -120,6 +120,7 @@ async def login(request: LoginRequest, db: Session = Depends(get_db)):
             "has_cv": user.cv is not None,
             # "cv_summary": cv_summary,  # Include CV summary if available
             "cv_key_info": cv_key_info,  # Include key info extracted from CV
+            "career_roadmap": user.career_roadmap,
             "created_at": user.created_at.strftime("%Y-%m-%d %H:%M:%S") if user.created_at else None,
         },
     )
@@ -174,6 +175,7 @@ async def get_profile(user: User = Depends(get_user_from_session), db: Session =
         "has_cv": user.cv is not None,
         # "cv_summary": cv_summary,  # Include CV summary if available
         "cv_key_info": cv_key_info,  # Include key info extracted from CV
+        "career_roadmap": user.career_roadmap,
         "created_at": user.created_at.strftime("%Y-%m-%d %H:%M:%S") if user.created_at else None,
     }
     
