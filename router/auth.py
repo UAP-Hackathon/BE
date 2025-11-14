@@ -124,7 +124,14 @@ async def login(request: LoginRequest, db: Session = Depends(get_db)):
         },
     )
 
-    response.set_cookie("SESSION", session_token)
+    response.set_cookie(
+        key="SESSION",
+        value=session_token,
+        httponly=True,
+        samesite="none",
+        secure=True,
+        max_age=86400 * 30,  # 30 days
+    )
     return response
 
 
@@ -258,4 +265,3 @@ async def reset_password(request: ResetPasswordRequest, db: Session = Depends(ge
     db.commit()
 
     return JSONResponse(status_code=200, content={"message": "Password reset"})
-

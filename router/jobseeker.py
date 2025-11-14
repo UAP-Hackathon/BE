@@ -13,10 +13,13 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional
 from middleware import permission_required
 from cv_processor import CVProcessor
-from openai_utils import SkillAssessment
+from openai_utils import SkillAssessment, CVGenerator
 import re
 import json
 from fastapi import Query
+import random
+
+
 
 router = APIRouter(
     prefix="/api/jobseeker",
@@ -45,13 +48,32 @@ class JobMatchFilter(BaseModel):
 class CurrentUserID(BaseModel):
     user_id: int
 
+class CVGenerateRequest(BaseModel):
+    full_name: str
+    email: EmailStr
+    phone: str
+    location: str
+    summary: str
+    job_title: str
+    skills: str
+    experience: str
+    education: str
+    languages: Optional[str] = ""
+    certifications: Optional[str] = ""
+    style: Optional[str] = "modern"
+    color: Optional[str] = "purple"
+
+class TextCorrectionRequest(BaseModel):
+    field_name: str
+    text: str
 
 
 
 @router.get("/matchJob/{user_id}", response_model=List[JobMatchResponse])
 async def match_job(
     user_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    user: User = Depends(permission_required("MATCH_JOB")),
 ):  
     """Match jobs with user's skills extracted from their CV"""
     # Get the current user from the database
@@ -216,81 +238,82 @@ class ReactExamSubmission(BaseModel):
 
 @router.get("/generate-assessment")
 async def generate_assessment(
-    skills: Optional[List[str]] = Query(None),
-    job_id: Optional[int] = None,
-    num_questions: Optional[int] = Query(5, ge=1, le=10),
-    question_type: Optional[str] = Query("mixed"),
-    db: Session = Depends(get_db)
+    skills: Optional[List[str]] = Query(
+        None,
+        description="Repeat the query param for each skill, e.g. ?skills=python&skills=aws",
+    ),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_user_from_session),
 ):
+    """
+    Generate an assessment by either using the provided skills or, if no skills
+    are supplied, auto-detecting them from the user's uploaded CV.
+    """
+    question_type = "mixed"
+    num_questions = random.randint(5, 10)
 
-    
-    skills_to_assess = []
-    
-    # If skills are provided directly, use those
-    if skills and len(skills) > 0:
-        skills_to_assess = skills
-    
-    # If job_id is provided, get skills from the job
-    elif job_id is not None:
-        job = db.query(Job).filter(Job.id == job_id).first()
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-        skills_to_assess = job.skills
-    
-    # If neither skills nor job_id is provided, extract skills from user's CV
+    skills_to_assess: List[str] = []
+
+    if skills:
+        # Support a single comma-delimited value coming from legacy clients
+        normalized: List[str] = []
+        for entry in skills:
+            if not entry:
+                continue
+            normalized.extend([skill.strip() for skill in entry.split(",") if skill.strip()])
+        skills_to_assess = normalized
     else:
-        if not user.cv:
-            raise HTTPException(status_code=400, detail="You need to upload your CV or specify skills to assess")
-        
-        # Process the CV to extract skills
+        if not user or not user.cv:
+            raise HTTPException(
+                status_code=400,
+                detail="You need to upload your CV or specify skills to assess",
+            )
+
         processor = CVProcessor()
         cv_text = processor.extract_text_from_pdf(user.cv)
-        
+
         if not cv_text:
             raise HTTPException(status_code=400, detail="Could not extract text from your CV")
-        
-        # Extract key information including skills
+
         key_info = processor.extract_key_info(cv_text)
-        user_skills = key_info.get('skills', [])
-        
-        # If no skills found, try to extract skills from the full text
+        user_skills = key_info.get("skills", []) or []
+
         if not user_skills:
-            # Simple skill extraction from full text as fallback
             common_tech_skills = [
-                "python", "java", "javascript", "html", "css", "react", "angular", "vue", 
-                "node", "express", "django", "flask", "spring", "hibernate", "sql", "nosql", 
-                "mongodb", "postgresql", "mysql", "oracle", "aws", "azure", "gcp", "docker", 
+                "python", "java", "javascript", "html", "css", "react", "angular", "vue",
+                "node", "express", "django", "flask", "spring", "hibernate", "sql", "nosql",
+                "mongodb", "postgresql", "mysql", "oracle", "aws", "azure", "gcp", "docker",
                 "kubernetes", "jenkins", "git", "ci/cd", "agile", "scrum", "rest", "graphql",
                 "machine learning", "ai", "data science", "tensorflow", "pytorch", "nlp",
-                "mobile", "android", "ios", "swift", "kotlin", "flutter", "react native"
+                "mobile", "android", "ios", "swift", "kotlin", "flutter", "react native",
             ]
-            
-            # Extract skills by looking for common tech keywords
+
+            lower_text = cv_text.lower()
             for skill in common_tech_skills:
-                # Use word boundaries to find whole words
-                pattern = r'\b' + re.escape(skill) + r'\b'
-                if re.search(pattern, cv_text.lower()):
+                pattern = r"\b" + re.escape(skill) + r"\b"
+                if re.search(pattern, lower_text):
                     user_skills.append(skill)
-        
+
         skills_to_assess = user_skills
-    
-    # Ensure we have skills to assess
+
+    skills_to_assess = [skill.lower() for skill in skills_to_assess]
+    skills_to_assess = list(dict.fromkeys(skills_to_assess))  # preserve order, remove dupes
+
     if not skills_to_assess:
         raise HTTPException(status_code=400, detail="No skills found to assess")
-    
-    # Generate questions using OpenAI
+
     questions = SkillAssessment.generate_questions(
         skills=skills_to_assess,
         num_questions=num_questions,
-        question_type=question_type
+        question_type=question_type,
     )
-    
+
     if not questions:
         raise HTTPException(status_code=500, detail="Failed to generate assessment questions")
-    
+
     return {
         "skills_assessed": skills_to_assess,
-        "questions": questions
+        "questions": questions,
     }
 
 
@@ -333,6 +356,30 @@ async def evaluate_answer(
         "user_answer": submission.answer,
         "evaluation": evaluation
     }
+
+
+@router.post("/generate-cv")
+async def generate_cv(
+    request: CVGenerateRequest,
+    user: User = Depends(get_user_from_session),
+):
+    """Generate CV HTML content using OpenAI."""
+    content = CVGenerator.generate_cv_html(request.dict())
+    if not content:
+        raise HTTPException(status_code=500, detail="Failed to generate CV content. Please try again.")
+    return {"content": content}
+
+
+@router.post("/correct-text")
+async def correct_text(
+    request: TextCorrectionRequest,
+    user: User = Depends(get_user_from_session),
+):
+    """Return corrected CV section text."""
+    corrected = CVGenerator.correct_text(request.field_name, request.text)
+    if corrected is None:
+        raise HTTPException(status_code=500, detail="Failed to correct text. Please try again.")
+    return {"corrected_text": corrected}
 
 
 class BatchAnswerSubmission(BaseModel):
